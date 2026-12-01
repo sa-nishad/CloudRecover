@@ -37,3 +37,19 @@ During steps 2 to 6 only one region should accept writes. The README lists write
 - Whether to restore into a new database instance and swap, or to restore over the existing primary resources, and how each interacts with Terraform state.
 - How long a write freeze the application's users can tolerate, which should be informed by the measured RTO and RPO.
 - Whether to automate this as a separate GitHub Actions workflow with a manual approval gate.
+
+## Drill and acceptance criteria
+
+This procedure should not be relied on until it has been rehearsed end to end in a non-production environment. A drill is complete when all of the following hold:
+
+- The steps have been run in order and the elapsed time for each step is recorded, so the real write-freeze duration is known.
+- Row counts and recent record identifiers match between the recovery and primary databases before DNS is changed.
+- Step 5 validation has been shown to fail correctly when the restored data is stale, and the rollback section has been exercised from that failure.
+- Detection (step 7) has been confirmed to fire again after cutback, for example by a controlled health check failure.
+- Anything that differed from this document is written back into it, and the Status line at the top is updated to reflect what was actually tested.
+
+## Known limitations
+
+- The snapshot copy captures a point in time. Any write accepted by the recovery application after the freeze would be lost, which is why write fencing matters.
+- Writes made to the original primary database before the outage but not replicated to the recovery region are outside the scope of this procedure.
+- DNS caching means some clients may keep reaching the recovery environment for a while after step 6.
