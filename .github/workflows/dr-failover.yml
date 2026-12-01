@@ -17,6 +17,12 @@ on:
           - apply
         default: apply
 
+      allow_stale:
+        description: 'Restore the recovery snapshot even if it is older than MAX_SNAPSHOT_AGE_HOURS. Only used when that repository variable is set.'
+        required: false
+        type: boolean
+        default: false
+
       trigger_source:
         description: 'What triggered disaster recovery'
         required: true
@@ -220,6 +226,8 @@ jobs:
         id: recovery_snapshot
         env:
           SOURCE_SNAPSHOT_IDENTIFIER: ${{ inputs.snapshot_identifier }}
+          MAX_SNAPSHOT_AGE_HOURS: ${{ vars.MAX_SNAPSHOT_AGE_HOURS }}
+          ALLOW_STALE: ${{ inputs.allow_stale }}
         run: |
           set -euo pipefail
 
@@ -314,6 +322,54 @@ jobs:
             --output text)
 
           echo "Terraform will restore recovery snapshot $RECOVERY_SNAPSHOT_IDENTIFIER, created at $RECOVERY_POINT."
+
+          # Freshness check (see docs/backup-freshness-and-retention.md).
+          # Age is measured from when the data was captured. OriginalSnapshotCreateTime
+          # is preferred because SnapshotCreateTime can reflect the cross-region copy.
+          CAPTURE_TIME=$(aws rds describe-db-snapshots \
+            --region "$DR_REGION" \
+            --filters "Name=db-snapshot-id,Values=$RECOVERY_SNAPSHOT_IDENTIFIER" \
+            --query 'DBSnapshots[0].OriginalSnapshotCreateTime' \
+            --output text)
+          if [[ -z "$CAPTURE_TIME" || "$CAPTURE_TIME" == "None" ]]; then
+            CAPTURE_TIME="$RECOVERY_POINT"
+          fi
+
+          FRESHNESS_RESULT="not enforced"
+          SNAPSHOT_AGE_HOURS="unknown"
+          if CAPTURE_EPOCH=$(date -u -d "$CAPTURE_TIME" +%s 2>/dev/null); then
+            SNAPSHOT_AGE_HOURS=$(( ($(date -u +%s) - CAPTURE_EPOCH) / 3600 ))
+            if [[ -z "${MAX_SNAPSHOT_AGE_HOURS:-}" ]]; then
+              echo "::warning::MAX_SNAPSHOT_AGE_HOURS is not set, so snapshot freshness is not enforced."
+            elif ! [[ "$MAX_SNAPSHOT_AGE_HOURS" =~ ^[0-9]+$ ]]; then
+              echo "::warning::MAX_SNAPSHOT_AGE_HOURS must be a whole number of hours; freshness is not enforced."
+            elif (( SNAPSHOT_AGE_HOURS > MAX_SNAPSHOT_AGE_HOURS )); then
+              if [[ "${ALLOW_STALE:-false}" == "true" ]]; then
+                FRESHNESS_RESULT="stale, allowed by allow_stale"
+                echo "::warning::Snapshot is ${SNAPSHOT_AGE_HOURS}h old (maximum ${MAX_SNAPSHOT_AGE_HOURS}h); continuing because allow_stale=true."
+              else
+                FRESHNESS_RESULT="stale, blocked"
+              fi
+            else
+              FRESHNESS_RESULT="within limit"
+            fi
+          else
+            echo "::warning::Could not parse the snapshot capture time; freshness is not enforced."
+          fi
+
+          {
+            echo "### Recovery point"
+            echo "- Snapshot: $RECOVERY_SNAPSHOT_IDENTIFIER"
+            echo "- Captured at: $CAPTURE_TIME"
+            echo "- Age (hours): $SNAPSHOT_AGE_HOURS"
+            echo "- Maximum age (hours): ${MAX_SNAPSHOT_AGE_HOURS:-not set}"
+            echo "- Freshness: $FRESHNESS_RESULT"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$FRESHNESS_RESULT" == "stale, blocked" ]]; then
+            echo "Snapshot is ${SNAPSHOT_AGE_HOURS}h old, older than the ${MAX_SNAPSHOT_AGE_HOURS}h maximum. Re-run with allow_stale=true to restore it anyway." >&2
+            exit 1
+          fi
 
           echo "snapshot_identifier=$RECOVERY_SNAPSHOT_IDENTIFIER" >> "$GITHUB_OUTPUT"
 
